@@ -1,1 +1,133 @@
-/venv
+# ========================================
+# Python
+# ========================================
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environment
+venv/
+env/
+ENV/
+.venv
+
+# ========================================
+# PyInstaller
+# ========================================
+
+# PyInstaller output
+dist/
+build/
+*.egg-info/
+
+# PyInstaller spec (اگه نمی‌خوای نگه داری، خط زیر رو uncomment کن)
+# *.spec
+
+# ========================================
+# فایل‌های خروجی
+# ========================================
+
+# پوشه Portable
+PriceEditor_Portable/
+
+# فایل‌های ZIP خروجی
+*.zip
+PriceEditor_*.zip
+
+# فایل‌های EXE (اگه نمی‌خوای توی Git باشه)
+*.exe
+
+# ========================================
+# تنظیمات شخصی
+# ========================================
+
+# فایل تنظیمات کاربر
+.price_editor_settings.json
+
+# فایل‌های موقت
+*.tmp
+*.temp
+*.log
+
+# ========================================
+# IDE / Editor
+# ========================================
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# PyCharm
+.idea/
+*.iml
+
+# Sublime Text
+*.sublime-project
+*.sublime-workspace
+
+# ========================================
+# سیستم عامل
+# ========================================
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Linux
+*~
+.directory
+
+# ========================================
+# تست و توسعه
+# ========================================
+
+# فایل‌های تست
+test_images/
+*.test.py
+test_*.py
+
+# فایل‌های نمونه (اگه می‌خوای ignore بشن)
+# samples/
+# examples/
+
+# ========================================
+# Tesseract
+# ========================================
+
+# فایل‌های Tesseract (اگه با پروژه bundle می‌کنی)
+Tesseract-OCR/
+tessdata/
+
+# ========================================
+# دیگر
+# ========================================
+
+# Backup files
+*.bak
+*.backup
+*~
+
+# تصاویر موقت (اگه برنامه تصویر موقت می‌سازه)
+temp_*.png
+temp_*.jpg
+
+# فایل‌های فشرده موقت
+*.rar
+*.7z
+*.tar.gz
+
+# Coverage reports (اگه تست می‌نویسی)
+htmlcov/
+.coverage
+.coverage.*
+
+# Documentation builds
+docs/_build/
