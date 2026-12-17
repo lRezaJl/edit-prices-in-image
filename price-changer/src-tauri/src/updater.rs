@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+#[cfg(not(target_os = "android"))]
+use tauri::Emitter;
+use tauri::{AppHandle, State};
 
 pub const GITHUB_REPO: &str = "lRezaJl/edit-prices-in-image";
+#[cfg(not(target_os = "android"))]
 pub const MANIFEST_URL: &str =
     "https://github.com/lRezaJl/edit-prices-in-image/releases/latest/download/update.json";
+#[cfg(not(target_os = "android"))]
 pub const GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/lRezaJl/edit-prices-in-image/releases/latest";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,6 +50,7 @@ pub struct UpdateCheckResult {
     pub package_kind: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateProgressEvent {
     pub stage: String,
@@ -61,6 +66,7 @@ pub struct UpdateInstallResult {
     pub message: String,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Deserialize)]
 struct ManifestPlatform {
     url: String,
@@ -74,6 +80,7 @@ struct ManifestPlatform {
     filename: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Deserialize)]
 struct UpdateManifest {
     version: String,
@@ -87,6 +94,7 @@ struct UpdateManifest {
     platforms: std::collections::HashMap<String, ManifestPlatform>,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubAsset {
     name: String,
@@ -94,6 +102,7 @@ struct GitHubAsset {
     size: u64,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -107,6 +116,7 @@ struct GitHubRelease {
     assets: Vec<GitHubAsset>,
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedVersion {
     major: u64,
@@ -115,6 +125,7 @@ struct ParsedVersion {
     pre: Option<String>,
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn parse_version(raw: &str) -> Option<ParsedVersion> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
     let (core, pre) = match cleaned.split_once('-') {
@@ -133,6 +144,7 @@ fn parse_version(raw: &str) -> Option<ParsedVersion> {
     })
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     let Some(cur) = parse_version(current) else {
         return false;
@@ -153,6 +165,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 pub fn validate_github_download_url(raw_url: &str) -> Result<(), String> {
     let trimmed = raw_url.trim();
     let rest = trimmed
