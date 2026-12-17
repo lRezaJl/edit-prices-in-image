@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -25,25 +26,43 @@ import androidx.exifinterface.media.ExifInterface
 import com.googlecode.tesseract.android.TessBaseAPI
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : TauriActivity() {
 
+    companion object {
+        private const val GITHUB_REPO = "lRezaJl/edit-prices-in-image"
+        private const val MANIFEST_URL =
+            "https://github.com/lRezaJl/edit-prices-in-image/releases/latest/download/update.json"
+        private const val GITHUB_API_LATEST_URL =
+            "https://api.github.com/repos/lRezaJl/edit-prices-in-image/releases/latest"
+    }
+
     private var appWebView: WebView? = null
     private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val ocrLock = Any()
+    private val updateCancelled = AtomicBoolean(false)
 
     private var pendingCameraReqId: String? = null
     private var pendingCameraFile: File? = null
     private var pendingCameraUri: Uri? = null
     private var pendingGalleryReqId: String? = null
+    private var pendingInstallApkPath: String? = null
 
     private lateinit var cameraPermissionLauncher: ActivityResultLauncher<String>
     private lateinit var takePictureLauncher: ActivityResultLauncher<Uri>
     private lateinit var pickGalleryLauncher: ActivityResultLauncher<String>
+    private lateinit var installPermissionLauncher: ActivityResultLauncher<Intent>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,6 +125,31 @@ class MainActivity : TauriActivity() {
                 }
             }
         }
+
+        installPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) {
+            val apkPath = pendingInstallApkPath ?: return@registerForActivityResult
+            val apkFile = File(apkPath)
+            val canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                packageManager.canRequestPackageInstalls()
+            if (canInstall && apkFile.exists()) {
+                emitUpdateProgress(
+                    "installing",
+                    apkFile.length(),
+                    apkFile.length(),
+                    "مجوز فعال شد. در حال باز کردن نصب‌کننده اندروید..."
+                )
+                launchApkInstaller(apkFile)
+            } else {
+                emitUpdateProgress(
+                    "needs_permission",
+                    apkFile.length(),
+                    apkFile.length(),
+                    "مجوز نصب از این منبع هنوز فعال نشده است."
+                )
+            }
+        }
     }
 
     override fun onWebViewCreate(webView: WebView) {
@@ -123,7 +167,9 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        updateCancelled.set(true)
         bgExecutor.shutdownNow()
+        updateExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -242,6 +288,191 @@ class MainActivity : TauriActivity() {
                 "window.__androidBridgeReject && window.__androidBridgeReject($safeReq, $safeErr);",
                 null
             )
+        }
+    }
+
+    private fun emitUpdateProgress(
+        stage: String,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        message: String
+    ) {
+        val percent = if (totalBytes > 0L) {
+            ((downloadedBytes * 100L) / totalBytes).coerceIn(0L, 100L).toInt()
+        } else {
+            0
+        }
+        val payload = JSONObject().apply {
+            put("stage", stage)
+            put("downloaded_bytes", downloadedBytes)
+            put("total_bytes", totalBytes)
+            put("percent", percent)
+            put("message", message)
+        }.toString()
+        val encoded = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val safePayload = JSONObject.quote(encoded)
+        runOnUiThread {
+            appWebView?.evaluateJavascript(
+                "window.__androidUpdateProgress && window.__androidUpdateProgress($safePayload);",
+                null
+            )
+        }
+    }
+
+    private fun getInstalledVersionName(): String {
+        return try {
+            val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            pInfo.versionName?.trim()?.removePrefix("v")?.removePrefix("V") ?: "2.0.0"
+        } catch (_: Exception) {
+            "2.0.0"
+        }
+    }
+
+    private fun validateGitHubHttpsUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("https://")) {
+            throw IllegalArgumentException("آدرس دانلود نامعتبر است (باید HTTPS باشد).")
+        }
+        val parsed = URL(trimmed)
+        if (!parsed.userInfo.isNullOrEmpty()) {
+            throw IllegalArgumentException("آدرس دانلود نامعتبر است.")
+        }
+        val host = parsed.host.lowercase(java.util.Locale.US)
+        val allowed = host == "github.com" ||
+            host == "api.github.com" ||
+            host == "objects.githubusercontent.com" ||
+            host == "release-assets.githubusercontent.com" ||
+            host == "github-releases.githubusercontent.com" ||
+            host.endsWith(".githubusercontent.com")
+        if (!allowed) {
+            throw IllegalArgumentException(
+                "دامنه دانلود ($host) خارج از سرور رسمی GitHub است و مسدود شد."
+            )
+        }
+    }
+
+    private fun openHttpsFollowingRedirects(
+        initialUrl: String,
+        acceptHeader: String? = null,
+        connectTimeoutMs: Int = 15000,
+        readTimeoutMs: Int = 30000
+    ): HttpURLConnection {
+        var currentUrl = initialUrl.trim()
+        val ua = "PriceChanger/${getInstalledVersionName()} (Android ${Build.VERSION.RELEASE})"
+        for (hop in 0 until 10) {
+            val urlObj = URL(currentUrl)
+            if (!urlObj.protocol.equals("https", ignoreCase = true)) {
+                throw IllegalArgumentException("تغییر مسیر ناامن HTTP مجاز نیست.")
+            }
+            val conn = (urlObj.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                setRequestProperty("User-Agent", ua)
+                if (!acceptHeader.isNullOrBlank()) {
+                    setRequestProperty("Accept", acceptHeader)
+                }
+            }
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 || code == 308
+            ) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) {
+                    throw IllegalStateException("پاسخ تغییر مسیر سرور ناقص است.")
+                }
+                currentUrl = URL(urlObj, loc).toString()
+                continue
+            }
+            return conn
+        }
+        throw IllegalStateException("تعداد تغییر مسیرهای شبکه بیش از حد مجاز است.")
+    }
+
+    private fun isNewerSemver(current: String, latest: String): Boolean {
+        fun parse(raw: String): Pair<Triple<Long, Long, Long>, String?>? {
+            val clean = raw.trim().removePrefix("v").removePrefix("V")
+            val dashIdx = clean.indexOf('-')
+            val core = (if (dashIdx >= 0) clean.substring(0, dashIdx) else clean).substringBefore('+')
+            val pre = if (dashIdx >= 0) clean.substring(dashIdx + 1).substringBefore('+') else null
+            val parts = core.split('.')
+            val maj = parts.getOrNull(0)?.toLongOrNull() ?: return null
+            val min = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+            val pat = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+            return Pair(Triple(maj, min, pat), pre)
+        }
+        val cur = parse(current) ?: return false
+        val lat = parse(latest) ?: return false
+        val c = cur.first
+        val l = lat.first
+        if (l.first != c.first) return l.first > c.first
+        if (l.second != c.second) return l.second > c.second
+        if (l.third != c.third) return l.third > c.third
+        return when {
+            cur.second != null && lat.second == null -> true
+            cur.second == null && lat.second != null -> false
+            cur.second != null && lat.second != null -> lat.second!! > cur.second!!
+            else -> false
+        }
+    }
+
+    private fun fetchSha256FromSums(assets: JSONArray, targetFileName: String): String? {
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            val name = a.optString("name", "").lowercase(java.util.Locale.US)
+            if (name.contains("sha256") && name.endsWith(".txt")) {
+                val dl = a.optString("browser_download_url", "")
+                if (dl.isBlank()) continue
+                return try {
+                    validateGitHubHttpsUrl(dl)
+                    val conn = openHttpsFollowingRedirects(dl)
+                    try {
+                        if (conn.responseCode !in 200..299) return null
+                        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        for (line in body.lineSequence()) {
+                            val tokens = line.trim().split(Regex("\\s+"))
+                            if (tokens.size >= 2) {
+                                val hash = tokens[0].trim()
+                                val fname = tokens[1].trimStart('*').trim()
+                                if (hash.length == 64 && fname.equals(targetFileName, ignoreCase = true)) {
+                                    return hash.lowercase(java.util.Locale.US)
+                                }
+                            }
+                        }
+                        null
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        return null
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        val apkUri = FileProvider.getUriForFile(
+            this@MainActivity,
+            "${packageName}.fileprovider",
+            apkFile
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runOnUiThread {
+            startActivity(intent)
         }
     }
 
@@ -456,6 +687,361 @@ class MainActivity : TauriActivity() {
                     putExtra(Intent.EXTRA_TEXT, text)
                 }
                 startActivity(Intent.createChooser(intent, "اشتراک‌گذاری لیست قیمت"))
+            }
+        }
+
+        @JavascriptInterface
+        fun getAppVersion(): String {
+            val obj = JSONObject()
+            obj.put("version", getInstalledVersionName())
+            obj.put("platform", "android")
+            obj.put("arch", Build.SUPPORTED_ABIS.firstOrNull() ?: "aarch64")
+            obj.put("repo", GITHUB_REPO)
+            obj.put("install_mode", "android")
+            return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun cancelUpdateDownload() {
+            updateCancelled.set(true)
+        }
+
+        @JavascriptInterface
+        fun checkForUpdate(reqId: String) {
+            updateExecutor.execute {
+                val currentVersion = getInstalledVersionName()
+                try {
+                    // 1. Primary: rate-limit-free update.json asset from latest release
+                    try {
+                        val conn = openHttpsFollowingRedirects(MANIFEST_URL)
+                        try {
+                            if (conn.responseCode in 200..299) {
+                                val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                                val manifest = JSONObject(raw)
+                                val latestVersion = manifest.optString("version", currentVersion)
+                                    .trim().removePrefix("v").removePrefix("V")
+                                val platforms = manifest.optJSONObject("platforms")
+                                val androidEntry = platforms?.optJSONObject("android-apk")
+                                    ?: platforms?.optJSONObject("android")
+
+                                val dlUrl = androidEntry?.optString("url", "")?.takeIf { it.isNotBlank() }
+                                if (dlUrl != null) validateGitHubHttpsUrl(dlUrl)
+
+                                val sha = androidEntry?.optString("sha256", "")?.takeIf { it.isNotBlank() }
+                                val size = if (androidEntry != null && androidEntry.has("size")) {
+                                    androidEntry.optLong("size", 0L).takeIf { it > 0L }
+                                } else null
+                                val fname = androidEntry?.optString("filename", "")?.takeIf { it.isNotBlank() }
+                                    ?: dlUrl?.substringBefore('?')?.substringAfterLast('/')
+                                val releaseUrl = manifest.optString("release_url", "")
+                                    .takeIf { it.isNotBlank() }
+                                    ?: "https://github.com/$GITHUB_REPO/releases/tag/v$latestVersion"
+
+                                val res = JSONObject().apply {
+                                    put("current_version", currentVersion)
+                                    put("latest_version", latestVersion)
+                                    put("update_available", isNewerSemver(currentVersion, latestVersion) && dlUrl != null)
+                                    put("release_notes", manifest.optString("notes", ""))
+                                    put("published_at", manifest.optString("published_at", "").ifBlank { JSONObject.NULL })
+                                    put("release_url", releaseUrl)
+                                    put("download_url", dlUrl ?: JSONObject.NULL)
+                                    put("sha256", sha ?: JSONObject.NULL)
+                                    put("file_size", size ?: JSONObject.NULL)
+                                    put("filename", fname ?: JSONObject.NULL)
+                                    put("package_kind", if (dlUrl != null) "apk" else JSONObject.NULL)
+                                }
+                                resolveJs(reqId, res.toString())
+                                return@execute
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    } catch (_: Exception) {
+                        // Fall through to GitHub Releases API
+                    }
+
+                    // 2. Fallback: GitHub Releases REST API
+                    val apiConn = openHttpsFollowingRedirects(
+                        GITHUB_API_LATEST_URL,
+                        acceptHeader = "application/vnd.github+json"
+                    )
+                    try {
+                        val code = apiConn.responseCode
+                        if (code == 404) {
+                            val res = JSONObject().apply {
+                                put("current_version", currentVersion)
+                                put("latest_version", currentVersion)
+                                put("update_available", false)
+                                put("release_notes", "")
+                                put("published_at", JSONObject.NULL)
+                                put("release_url", "https://github.com/$GITHUB_REPO/releases")
+                                put("download_url", JSONObject.NULL)
+                                put("sha256", JSONObject.NULL)
+                                put("file_size", JSONObject.NULL)
+                                put("filename", JSONObject.NULL)
+                                put("package_kind", JSONObject.NULL)
+                            }
+                            resolveJs(reqId, res.toString())
+                            return@execute
+                        }
+                        if (code !in 200..299) {
+                            throw IllegalStateException("خطای سرور GitHub هنگام بررسی بروزرسانی (کد $code).")
+                        }
+
+                        val raw = apiConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val rel = JSONObject(raw)
+                        val latestVersion = rel.optString("tag_name", currentVersion)
+                            .trim().removePrefix("v").removePrefix("V")
+                        val assets = rel.optJSONArray("assets") ?: JSONArray()
+
+                        var chosenApk: JSONObject? = null
+                        val prefersArm64 = Build.SUPPORTED_ABIS.any { it.contains("arm64") }
+                        for (i in 0 until assets.length()) {
+                            val a = assets.optJSONObject(i) ?: continue
+                            val name = a.optString("name", "").lowercase(java.util.Locale.US)
+                            if (!name.endsWith(".apk")) continue
+                            if (chosenApk == null) {
+                                chosenApk = a
+                            } else if (prefersArm64 && (name.contains("arm64") || name.contains("aarch64"))) {
+                                chosenApk = a
+                            }
+                        }
+
+                        val dlUrl = chosenApk?.optString("browser_download_url", "")?.takeIf { it.isNotBlank() }
+                        val fname = chosenApk?.optString("name", "")?.takeIf { it.isNotBlank() }
+                        val size = chosenApk?.optLong("size", 0L)?.takeIf { it > 0L }
+                        var sha: String? = null
+                        if (dlUrl != null) {
+                            validateGitHubHttpsUrl(dlUrl)
+                            if (fname != null) {
+                                sha = fetchSha256FromSums(assets, fname)
+                            }
+                        }
+
+                        val releaseUrl = rel.optString("html_url", "")
+                            .takeIf { it.isNotBlank() }
+                            ?: "https://github.com/$GITHUB_REPO/releases/tag/v$latestVersion"
+
+                        val res = JSONObject().apply {
+                            put("current_version", currentVersion)
+                            put("latest_version", latestVersion)
+                            put("update_available", isNewerSemver(currentVersion, latestVersion) && dlUrl != null)
+                            put("release_notes", rel.optString("body", ""))
+                            put("published_at", rel.optString("published_at", "").ifBlank { JSONObject.NULL })
+                            put("release_url", releaseUrl)
+                            put("download_url", dlUrl ?: JSONObject.NULL)
+                            put("sha256", sha ?: JSONObject.NULL)
+                            put("file_size", size ?: JSONObject.NULL)
+                            put("filename", fname ?: JSONObject.NULL)
+                            put("package_kind", if (dlUrl != null) "apk" else JSONObject.NULL)
+                        }
+                        resolveJs(reqId, res.toString())
+                    } finally {
+                        apiConn.disconnect()
+                    }
+                } catch (e: Exception) {
+                    rejectJs(reqId, "خطا در بررسی بروزرسانی: ${e.message ?: e}")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadAndInstallUpdate(
+            reqId: String,
+            downloadUrl: String,
+            expectedSha256: String,
+            filename: String
+        ) {
+            updateExecutor.execute {
+                var outFile: File? = null
+                try {
+                    validateGitHubHttpsUrl(downloadUrl)
+                    updateCancelled.set(false)
+                    emitUpdateProgress("downloading", 0L, 0L, "در حال اتصال به GitHub برای دانلود APK...")
+
+                    val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                    updatesDir.listFiles()?.forEach { it.delete() }
+
+                    val rawName = filename.ifBlank {
+                        downloadUrl.substringBefore('?').substringAfterLast('/').ifBlank { "PriceChanger-update.apk" }
+                    }
+                    val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
+                    outFile = File(updatesDir, safeName)
+
+                    val conn = openHttpsFollowingRedirects(downloadUrl, readTimeoutMs = 120000)
+                    try {
+                        val code = conn.responseCode
+                        if (code !in 200..299) {
+                            throw IllegalStateException("دانلود بروزرسانی ناموفق بود (کد HTTP $code).")
+                        }
+                        val totalBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            conn.contentLengthLong.coerceAtLeast(0L)
+                        } else {
+                            conn.contentLength.toLong().coerceAtLeast(0L)
+                        }
+
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        val buf = ByteArray(32 * 1024)
+                        var downloaded = 0L
+                        var lastEmit = 0L
+
+                        BufferedInputStream(conn.inputStream).use { input ->
+                            FileOutputStream(outFile).use { output ->
+                                while (true) {
+                                    if (updateCancelled.get()) {
+                                        throw InterruptedException("CANCELLED")
+                                    }
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    output.write(buf, 0, n)
+                                    digest.update(buf, 0, n)
+                                    downloaded += n.toLong()
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmit >= 100L) {
+                                        emitUpdateProgress(
+                                            "downloading",
+                                            downloaded,
+                                            totalBytes,
+                                            "در حال دانلود نسخه جدید..."
+                                        )
+                                        lastEmit = now
+                                    }
+                                }
+                                output.flush()
+                            }
+                        }
+
+                        val finalTotal = maxOf(totalBytes, downloaded)
+                        emitUpdateProgress(
+                            "verifying",
+                            downloaded,
+                            finalTotal,
+                            "در حال بررسی سلامت و اصالت فایل APK..."
+                        )
+
+                        val cleanExpected = expectedSha256.trim().lowercase(java.util.Locale.US)
+                        if (cleanExpected.length == 64) {
+                            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                            if (actual != cleanExpected) {
+                                outFile.delete()
+                                emitUpdateProgress("error", downloaded, finalTotal, "خطای اصالت فایل!")
+                                throw SecurityException(
+                                    "کد امنیتی SHA-256 فایل دانلودشده مطابقت ندارد. نصب به دلایل امنیتی لغو شد."
+                                )
+                            }
+                        }
+
+                        // Verify APK (ZIP) magic header PK\x03\x04
+                        val magic = ByteArray(4)
+                        val readMagic = FileInputStream(outFile).use { it.read(magic) }
+                        if (readMagic < 4 ||
+                            magic[0] != 0x50.toByte() ||
+                            magic[1] != 0x4B.toByte() ||
+                            magic[2] != 0x03.toByte() ||
+                            magic[3] != 0x04.toByte()
+                        ) {
+                            outFile.delete()
+                            throw IllegalStateException("فایل دانلودشده یک بسته نصبی معتبر اندروید (APK) نیست.")
+                        }
+
+                        pendingInstallApkPath = outFile.absolutePath
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            !packageManager.canRequestPackageInstalls()
+                        ) {
+                            emitUpdateProgress(
+                                "needs_permission",
+                                downloaded,
+                                finalTotal,
+                                "برای نصب خودکار، مجوز «نصب برنامه‌های ناشناس» را فعال کنید و برگردید."
+                            )
+                            val permIntent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                            runOnUiThread {
+                                installPermissionLauncher.launch(permIntent)
+                            }
+                            val res = JSONObject().apply {
+                                put("status", "needs_permission")
+                                put(
+                                    "message",
+                                    "فایل دانلود شد. مجوز نصب برنامه را فعال کنید تا نصب به صورت خودکار ادامه یابد."
+                                )
+                            }
+                            resolveJs(reqId, res.toString())
+                            return@execute
+                        }
+
+                        emitUpdateProgress(
+                            "installing",
+                            downloaded,
+                            finalTotal,
+                            "در حال باز کردن صفحه نصب اندروید..."
+                        )
+                        launchApkInstaller(outFile)
+
+                        val res = JSONObject().apply {
+                            put("status", "installing")
+                            put("message", "بسته بروزرسانی آماده نصب است. دکمه Update / بروزرسانی را تایید کنید.")
+                        }
+                        resolveJs(reqId, res.toString())
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (e: InterruptedException) {
+                    outFile?.delete()
+                    emitUpdateProgress("cancelled", 0L, 0L, "دانلود بروزرسانی لغو شد.")
+                    rejectJs(reqId, "دانلود بروزرسانی توسط کاربر لغو شد.")
+                } catch (e: Exception) {
+                    if (e !is SecurityException) {
+                        // Keep file only if already verified; otherwise delete partial download
+                        if (pendingInstallApkPath != outFile?.absolutePath) {
+                            outFile?.delete()
+                        }
+                    }
+                    emitUpdateProgress("error", 0L, 0L, e.message ?: "خطا در بروزرسانی")
+                    rejectJs(reqId, "خطا در دانلود یا نصب بروزرسانی: ${e.message ?: e}")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun installPendingApk(reqId: String) {
+            try {
+                val apkPath = pendingInstallApkPath
+                    ?: throw IllegalStateException("فایل بروزرسانی دانلودشده‌ای یافت نشد.")
+                val apkFile = File(apkPath)
+                if (!apkFile.exists()) {
+                    pendingInstallApkPath = null
+                    throw IllegalStateException("فایل موقت بروزرسانی حذف شده است. دوباره دانلود کنید.")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !packageManager.canRequestPackageInstalls()
+                ) {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                    runOnUiThread {
+                        installPermissionLauncher.launch(permIntent)
+                    }
+                    val res = JSONObject().apply {
+                        put("status", "needs_permission")
+                        put("message", "لطفاً مجوز نصب برنامه از این منبع را فعال کنید.")
+                    }
+                    resolveJs(reqId, res.toString())
+                    return
+                }
+                launchApkInstaller(apkFile)
+                val res = JSONObject().apply {
+                    put("status", "installing")
+                    put("message", "صفحه نصب اندروید باز شد.")
+                }
+                resolveJs(reqId, res.toString())
+            } catch (e: Exception) {
+                rejectJs(reqId, e.message ?: "خطا در اجرای نصب فایل APK")
             }
         }
     }

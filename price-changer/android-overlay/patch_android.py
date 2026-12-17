@@ -8,6 +8,7 @@ Patch Tauri v2's generated Android project (src-tauri/gen/android/) with:
 """
 
 from pathlib import Path
+import json
 import re
 import shutil
 import sys
@@ -89,6 +90,20 @@ def patch_manifest() -> None:
         )
         text = text.replace("<application", cam_block + "    <application", 1)
 
+    if "android.permission.INTERNET" not in text:
+        text = text.replace(
+            "<application",
+            '    <uses-permission android:name="android.permission.INTERNET" />\n    <application',
+            1,
+        )
+
+    if "android.permission.REQUEST_INSTALL_PACKAGES" not in text:
+        text = text.replace(
+            "<application",
+            '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application',
+            1,
+        )
+
     if 'android:supportsRtl=' not in text:
         text = text.replace("<application", '<application\n        android:supportsRtl="true"', 1)
 
@@ -145,11 +160,49 @@ def copy_resources_and_kotlin() -> None:
     print(f"[patch] Replaced {target_kt.relative_to(ROOT)} (package {pkg})")
 
 
+def sync_android_version() -> None:
+    """Ensure app/tauri.properties versionName & strictly-increasing versionCode match tauri.conf.json."""
+    conf_path = ROOT / "src-tauri" / "tauri.conf.json"
+    if not conf_path.exists():
+        return
+    conf = json.loads(conf_path.read_text(encoding="utf-8"))
+    version = str(conf.get("version", "2.0.0")).strip().lstrip("vV")
+    core = version.split("-", 1)[0].split("+", 1)[0]
+    parts = [int(p) for p in core.split(".") if p.isdigit()]
+    major = parts[0] if len(parts) > 0 else 2
+    minor = parts[1] if len(parts) > 1 else 0
+    patch = parts[2] if len(parts) > 2 else 0
+    version_code = major * 1_000_000 + minor * 1_000 + patch
+
+    props_path = APP_DIR / "tauri.properties"
+    if props_path.exists():
+        lines = props_path.read_text(encoding="utf-8").splitlines()
+        out_lines = []
+        seen_name = False
+        seen_code = False
+        for line in lines:
+            if line.startswith("tauri.android.versionName="):
+                out_lines.append(f"tauri.android.versionName={version}")
+                seen_name = True
+            elif line.startswith("tauri.android.versionCode="):
+                out_lines.append(f"tauri.android.versionCode={version_code}")
+                seen_code = True
+            else:
+                out_lines.append(line)
+        if not seen_code:
+            out_lines.append(f"tauri.android.versionCode={version_code}")
+        if not seen_name:
+            out_lines.append(f"tauri.android.versionName={version}")
+        props_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        print(f"[patch] Synced tauri.properties -> versionName={version}, versionCode={version_code}")
+
+
 def main() -> int:
     ensure_exists(ANDROID_DIR)
     patch_repositories()
     patch_app_gradle()
     patch_manifest()
+    sync_android_version()
     copy_resources_and_kotlin()
     print("[patch] Android project patched cleanly!")
     return 0

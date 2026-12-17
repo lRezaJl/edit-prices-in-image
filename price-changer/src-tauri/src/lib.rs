@@ -1,4 +1,5 @@
 mod tesseract;
+mod updater;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -521,6 +522,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState(Mutex::new(WorkspaceState::default())))
+        .manage(updater::UpdaterControl::default())
         .invoke_handler(tauri::generate_handler![
             check_ocr_status,
             set_tesseract_path,
@@ -540,6 +542,10 @@ pub fn run() {
             save_text_file,
             save_excel_file,
             export_excel_base64,
+            updater::get_app_version,
+            updater::check_for_update,
+            updater::download_and_install_update,
+            updater::cancel_update_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Price Changer");

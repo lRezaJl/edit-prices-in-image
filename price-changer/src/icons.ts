@@ -206,4 +206,34 @@ export const icons = {
       `<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>`,
       s
     ),
+
+  refreshCw: (s = 17) =>
+    svg(
+      `<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>`,
+      s
+    ),
+
+  arrowUpCircle: (s = 18) =>
+    svg(
+      `<circle cx="12" cy="12" r="9"/><path d="m16 12-4-4-4 4"/><path d="M12 16V8"/>`,
+      s
+    ),
+
+  shieldCheck: (s = 16) =>
+    svg(
+      `<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>`,
+      s
+    ),
+
+  alertCircle: (s = 17) =>
+    svg(
+      `<circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>`,
+      s
+    ),
+
+  externalLink: (s = 15) =>
+    svg(
+      `<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>`,
+      s
+    ),
 };

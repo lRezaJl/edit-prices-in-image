@@ -1,6 +1,7 @@
 import "./styles.css";
 import { api, encodeUtf8Base64 } from "./api";
 import { ImageCanvasController, type CanvasMode } from "./canvas";
+import { closeUpdateModal, initUpdaterUI, renderUpdateModalHtml } from "./updater-ui";
 import {
   applyFormulaPreview,
   escapeHtml,
@@ -358,7 +359,7 @@ function mountShell() {
           <div class="brand-copy">
             <h1>ویرایشگر جدول قیمت</h1>
             <div class="brand-sub">
-              <span>نسخه ۲.۰</span>
+              <span id="app-version-label">نسخه ۲.۰.۰</span>
               <span aria-hidden="true">·</span>
               <span>خروجی تصویر، متن و اکسل</span>
             </div>
@@ -414,6 +415,10 @@ function mountShell() {
         </button>
         <button id="btn-redo" type="button" class="btn btn-ghost btn-icon" disabled aria-label="جلو (Ctrl+Y)" title="جلو (Ctrl+Y)">
           ${icons.redo(18)}
+        </button>
+        <button id="btn-update" type="button" class="btn btn-ghost btn-icon btn-update" aria-label="بررسی بروزرسانی برنامه" title="بررسی بروزرسانی">
+          ${icons.arrowUpCircle(18)}
+          <span id="update-dot" class="update-dot" aria-hidden="true"></span>
         </button>
         <button id="btn-theme" type="button" class="btn btn-ghost btn-icon" aria-label="تغییر تم تاریک و روشن" title="تغییر تم">
           ${icons.sun(18)}
@@ -1094,6 +1099,8 @@ function mountShell() {
       </div>
     </div>
   </div>
+
+  ${renderUpdateModalHtml()}
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   `;
@@ -2589,6 +2596,7 @@ function bindUIEvents() {
     } else if (e.key === "Escape") {
       setCanvasMode("inspect");
       closeManualModal();
+      closeUpdateModal();
       document.getElementById("source-modal")?.classList.remove("open");
       if (state.sheetOpen) setSheetOpen(false);
       if (state.selectedItemId) {
@@ -2608,6 +2616,7 @@ async function bootstrap() {
   updateUnitBadges();
   renderTableAndExports();
   bindUIEvents();
+  void initUpdaterUI({ showToast });
 
   try {
     const status = await api.checkOcrStatus();

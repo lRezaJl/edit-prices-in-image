@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AppVersionInfo,
   BBox,
   ExcelExportOptions,
   FormulaConfig,
@@ -14,6 +16,9 @@ import type {
   TableAnalysis,
   TableColumn,
   TextExportOptions,
+  UpdateCheckResult,
+  UpdateInstallResult,
+  UpdateProgressEvent,
 } from "./types";
 
 interface PreparedOcrImage {
@@ -38,6 +43,16 @@ interface AndroidNativeBridge {
     shareNow: boolean
   ): void;
   shareText(text: string): void;
+  getAppVersion?(): string;
+  checkForUpdate?(reqId: string): void;
+  downloadAndInstallUpdate?(
+    reqId: string,
+    downloadUrl: string,
+    expectedSha256: string,
+    filename: string
+  ): void;
+  cancelUpdateDownload?(): void;
+  installPendingApk?(reqId: string): void;
 }
 
 declare global {
@@ -45,6 +60,7 @@ declare global {
     AndroidBridge?: AndroidNativeBridge;
     __androidBridgeResolve?: (reqId: string, payloadB64: string) => void;
     __androidBridgeReject?: (reqId: string, errorB64: string) => void;
+    __androidUpdateProgress?: (payloadB64: string) => void;
   }
 }
 
@@ -66,6 +82,7 @@ const pendingNativeCalls = new Map<
   string,
   { resolve: (val: string) => void; reject: (err: Error) => void }
 >();
+const androidUpdateProgressListeners = new Set<(ev: UpdateProgressEvent) => void>();
 let nativeReqSeq = 1;
 
 if (typeof window !== "undefined") {
@@ -87,6 +104,20 @@ if (typeof window !== "undefined") {
       entry.reject(new Error(decodeBase64Utf8(errorB64)));
     } catch {
       entry.reject(new Error("خطای داخلی اندروید"));
+    }
+  };
+  window.__androidUpdateProgress = (payloadB64: string) => {
+    try {
+      const ev = JSON.parse(decodeBase64Utf8(payloadB64)) as UpdateProgressEvent;
+      androidUpdateProgressListeners.forEach((cb) => {
+        try {
+          cb(ev);
+        } catch (err) {
+          console.error(err);
+        }
+      });
+    } catch (err) {
+      console.error(err);
     }
   };
 }
@@ -256,4 +287,89 @@ export const api = {
     formula: FormulaConfig,
     opts: ExcelExportOptions
   ) => invoke<string>("export_excel_base64", { columns, items, formula, opts }),
+
+  getAppVersion: async (): Promise<AppVersionInfo> => {
+    if (window.AndroidBridge?.getAppVersion) {
+      return JSON.parse(window.AndroidBridge.getAppVersion()) as AppVersionInfo;
+    }
+    try {
+      return await invoke<AppVersionInfo>("get_app_version");
+    } catch {
+      return {
+        version: "2.0.0",
+        platform: "web",
+        arch: "web",
+        repo: "lRezaJl/edit-prices-in-image",
+        install_mode: "web",
+      };
+    }
+  },
+
+  checkForUpdate: async (): Promise<UpdateCheckResult> => {
+    if (window.AndroidBridge?.checkForUpdate) {
+      const raw = await callAndroidAsync((id) => window.AndroidBridge!.checkForUpdate!(id));
+      return JSON.parse(raw) as UpdateCheckResult;
+    }
+    return invoke<UpdateCheckResult>("check_for_update");
+  },
+
+  downloadAndInstallUpdate: async (info: UpdateCheckResult): Promise<UpdateInstallResult> => {
+    if (!info.download_url) {
+      throw new Error("لینک دانلود برای این سیستم‌عامل در نسخه جدید یافت نشد.");
+    }
+    if (window.AndroidBridge?.downloadAndInstallUpdate) {
+      const raw = await callAndroidAsync((id) =>
+        window.AndroidBridge!.downloadAndInstallUpdate!(
+          id,
+          info.download_url!,
+          info.sha256 ?? "",
+          info.filename ?? ""
+        )
+      );
+      return JSON.parse(raw) as UpdateInstallResult;
+    }
+    return invoke<UpdateInstallResult>("download_and_install_update", {
+      downloadUrl: info.download_url,
+      sha256: info.sha256,
+      filename: info.filename,
+      packageKind: info.package_kind,
+    });
+  },
+
+  cancelUpdateDownload: async (): Promise<void> => {
+    if (window.AndroidBridge?.cancelUpdateDownload) {
+      window.AndroidBridge.cancelUpdateDownload();
+      return;
+    }
+    try {
+      await invoke("cancel_update_download");
+    } catch {
+      // Ignore if running outside Tauri
+    }
+  },
+
+  installPendingAndroidApk: async (): Promise<UpdateInstallResult> => {
+    if (!window.AndroidBridge?.installPendingApk) {
+      throw new Error("این عملیات فقط در نسخه اندروید پشتیبانی می‌شود.");
+    }
+    const raw = await callAndroidAsync((id) => window.AndroidBridge!.installPendingApk!(id));
+    return JSON.parse(raw) as UpdateInstallResult;
+  },
+
+  onUpdateProgress: async (cb: (ev: UpdateProgressEvent) => void): Promise<() => void> => {
+    if (window.AndroidBridge) {
+      androidUpdateProgressListeners.add(cb);
+      return () => {
+        androidUpdateProgressListeners.delete(cb);
+      };
+    }
+    try {
+      const unlisten = await listen<UpdateProgressEvent>("update-progress", (event) => {
+        if (event.payload) cb(event.payload);
+      });
+      return unlisten;
+    } catch {
+      return () => {};
+    }
+  },
 };

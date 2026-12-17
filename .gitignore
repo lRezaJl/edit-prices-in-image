@@ -25,6 +25,7 @@ local.properties
 *.aab
 *.keystore
 *.jks
+*.keystore.base64.txt
 
 # ========================================
 # Python & Legacy v1.0 (legacy-v1/)

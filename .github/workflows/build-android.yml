@@ -87,6 +87,11 @@ jobs:
 
       - name: Sign Release APK for direct phone installation
         working-directory: price-changer
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
@@ -98,24 +103,35 @@ jobs:
 
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
           KEYSTORE="/tmp/pricechanger-release.keystore"
-          keytool -genkeypair -v \
-            -keystore "$KEYSTORE" \
-            -alias pricechanger \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass pricechanger123 -keypass pricechanger123 \
-            -dname "CN=PriceChanger, OU=Mobile, O=ChangePrice, L=Tehran, C=IR"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD secret}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-pricechanger}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+            echo "Using persistent Android release keystore from GitHub Secrets."
+          else
+            KS_PASS="pricechanger123"
+            KEY_ALIAS="pricechanger"
+            KEY_PASS="pricechanger123"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=PriceChanger, OU=Mobile, O=ChangePrice, L=Tehran, C=IR"
+          fi
 
           mkdir -p dist-android
           "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_IN" dist-android/aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE" \
-            --ks-key-alias pricechanger \
-            --ks-pass pass:pricechanger123 \
-            --key-pass pass:pricechanger123 \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
             --out dist-android/PriceChanger-v2.0-android.apk \
             dist-android/aligned.apk
           "$BUILD_TOOLS/apksigner" verify dist-android/PriceChanger-v2.0-android.apk
-          rm -f dist-android/aligned.apk
+          rm -f dist-android/aligned.apk "$KEYSTORE"
           ls -lh dist-android/PriceChanger-v2.0-android.apk
 
       - name: Upload signed APK artifact

@@ -131,3 +131,47 @@ export interface SaveResult {
   path: string;
   bytes_written: number;
 }
+
+export interface AppVersionInfo {
+  version: string;
+  platform: "windows" | "android" | "macos" | "linux" | "web";
+  arch: string;
+  repo: string;
+  install_mode: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_notes: string;
+  published_at: string | null;
+  release_url: string;
+  download_url: string | null;
+  sha256: string | null;
+  file_size: number | null;
+  filename: string | null;
+  package_kind: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage:
+    | "checking"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "needs_permission"
+    | "restarting"
+    | "done"
+    | "error"
+    | "cancelled";
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface UpdateInstallResult {
+  status: string;
+  message: string;
+}

@@ -1,0 +1,456 @@
+name: Release Windows & Android (Auto-Update)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (SemVer without v, e.g. 2.1.0)"
+        required: true
+        type: string
+      notes:
+        description: "Release notes (Persian or English)"
+        required: false
+        default: ""
+        type: string
+      android_abi:
+        description: "Target Android ABI"
+        required: true
+        default: "aarch64"
+        type: choice
+        options:
+          - aarch64
+          - universal
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version & release notes
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VER="${INPUT_VERSION#v}"
+            VER="${VER#V}"
+          else
+            VER="${REF_NAME#v}"
+            VER="${VER#V}"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid semantic version '$VER'"
+            exit 1
+          fi
+          TAG="v${VER}"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          NOTES_TEXT="$INPUT_NOTES"
+          if [ -z "$NOTES_TEXT" ]; then
+            NOTES_TEXT=$(git tag -l --format='%(contents)' "$TAG" 2>/dev/null || true)
+          fi
+          if [ -z "$NOTES_TEXT" ]; then
+            NOTES_TEXT="بروزرسانی نسخه ${VER} — بهبود عملکرد و رفع اشکالات"
+          fi
+          {
+            echo "notes<<EOF_NOTES"
+            printf '%s\n' "$NOTES_TEXT"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: price-changer/package-lock.json
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync release version across manifests
+        shell: python
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          import json, os, re
+          from pathlib import Path
+
+          ver = os.environ["REL_VERSION"]
+          root = Path("price-changer")
+
+          # package.json
+          pkg = root / "package.json"
+          data = json.loads(pkg.read_text(encoding="utf-8"))
+          data["version"] = ver
+          pkg.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          # tauri.conf.json
+          tconf = root / "src-tauri" / "tauri.conf.json"
+          tdata = json.loads(tconf.read_text(encoding="utf-8"))
+          tdata["version"] = ver
+          tconf.write_text(json.dumps(tdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          # Workspace Cargo.toml
+          ctoml = root / "Cargo.toml"
+          text = ctoml.read_text(encoding="utf-8")
+          text = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', text, count=1)
+          ctoml.write_text(text, encoding="utf-8")
+          print(f"Synced version to {ver}")
+
+      - name: Install frontend dependencies
+        working-directory: price-changer
+        run: npm ci
+
+      - name: Build Windows Standalone EXE + NSIS Installer
+        working-directory: price-changer
+        run: npx tauri build --bundles nsis
+
+      - name: Package Windows release files & checksums
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:REL_VERSION
+          $outDir = "release-windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $exeSrc = "price-changer/target/release/price-changer.exe"
+          if (-not (Test-Path $exeSrc)) { throw "Missing built Windows exe: $exeSrc" }
+          $portableName = "PriceChanger-v$ver-windows-x64.exe"
+          $portableDst = Join-Path $outDir $portableName
+          Copy-Item $exeSrc $portableDst -Force
+          $portableHash = (Get-FileHash -Algorithm SHA256 $portableDst).Hash.ToLowerInvariant()
+          $portableSize = (Get-Item $portableDst).Length
+
+          $meta = [ordered]@{
+            portable = [ordered]@{
+              filename = $portableName
+              sha256 = $portableHash
+              size = $portableSize
+              kind = "portable_exe"
+            }
+          }
+
+          $nsis = Get-ChildItem "price-changer/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($nsis) {
+            $setupName = "PriceChanger-v$ver-windows-x64-setup.exe"
+            $setupDst = Join-Path $outDir $setupName
+            Copy-Item $nsis.FullName $setupDst -Force
+            $setupHash = (Get-FileHash -Algorithm SHA256 $setupDst).Hash.ToLowerInvariant()
+            $setupSize = (Get-Item $setupDst).Length
+            $meta["installer"] = [ordered]@{
+              filename = $setupName
+              sha256 = $setupHash
+              size = $setupSize
+              kind = "installer_exe"
+            }
+          }
+
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $outDir "windows-meta.json")
+          Get-ChildItem $outDir
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-windows/
+          retention-days: 7
+
+  build-android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: price-changer/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Rust + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Configure Android SDK & NDK env
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_DIR" ] && [ -d "$SDK_DIR/ndk" ]; then
+            NDK_DIR=$(ls -d "$SDK_DIR/ndk"/* | sort -V | tail -n 1)
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Sync release version across manifests
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          ver = os.environ["REL_VERSION"]
+          root = Path("price-changer")
+
+          pkg = root / "package.json"
+          data = json.loads(pkg.read_text(encoding="utf-8"))
+          data["version"] = ver
+          pkg.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          tconf = root / "src-tauri" / "tauri.conf.json"
+          tdata = json.loads(tconf.read_text(encoding="utf-8"))
+          tdata["version"] = ver
+          tconf.write_text(json.dumps(tdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          ctoml = root / "Cargo.toml"
+          text = ctoml.read_text(encoding="utf-8")
+          text = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', text, count=1)
+          ctoml.write_text(text, encoding="utf-8")
+          print(f"Synced Android build version to {ver}")
+          PY
+
+      - name: Install frontend dependencies
+        working-directory: price-changer
+        run: npm ci
+
+      - name: Initialize Tauri v2 Android project
+        working-directory: price-changer
+        run: npx tauri android init --ci --skip-targets-install
+
+      - name: Apply offline Persian OCR, Camera, Gallery, Share & Auto-Update overlay
+        working-directory: price-changer
+        run: python3 android-overlay/patch_android.py
+
+      - name: Build Android Release APK
+        working-directory: price-changer
+        env:
+          ABI: ${{ github.event.inputs.android_abi || 'aarch64' }}
+        run: |
+          if [ "$ABI" = "universal" ]; then
+            npx tauri android build --apk --ci --target aarch64 --target armv7
+          else
+            npx tauri android build --apk --ci --target aarch64
+          fi
+
+      - name: Sign Release APK & compute SHA-256
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_IN=$(find price-changer/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK_IN" ]; then
+            echo "ERROR: No APK produced by Gradle build"
+            exit 1
+          fi
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          KEYSTORE="/tmp/pricechanger-release.keystore"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD secret}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-pricechanger}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+            echo "Signing APK with persistent repository keystore (seamless in-place Android updates enabled)."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured! Generating a temporary keystore. For seamless in-place Android updates across versions, run price-changer/scripts/create-android-keystore.ps1 and add the GitHub Secrets."
+            KS_PASS="pricechanger123"
+            KEY_ALIAS="pricechanger"
+            KEY_PASS="pricechanger123"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=PriceChanger, OU=Mobile, O=ChangePrice, L=Tehran, C=IR"
+          fi
+
+          mkdir -p release-android
+          APK_NAME="PriceChanger-v${REL_VERSION}-android.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_IN" release-android/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "release-android/$APK_NAME" \
+            release-android/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify "release-android/$APK_NAME"
+          rm -f release-android/aligned.apk "$KEYSTORE"
+
+          APK_SHA=$(sha256sum "release-android/$APK_NAME" | awk '{print $1}')
+          APK_SIZE=$(stat -c%s "release-android/$APK_NAME")
+          python3 - <<PY
+          import json
+          meta = {
+              "filename": "$APK_NAME",
+              "sha256": "$APK_SHA",
+              "size": int("$APK_SIZE"),
+              "kind": "apk",
+          }
+          with open("release-android/android-meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          PY
+          ls -lh release-android/
+
+      - name: Upload Android build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-android/
+          retention-days: 7
+
+  publish-release:
+    needs: [prepare, build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist-release
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-android
+          path: dist-release
+
+      - name: Generate update.json manifest & SHA256SUMS.txt
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          REL_TAG: ${{ needs.prepare.outputs.tag }}
+          REL_NOTES: ${{ needs.prepare.outputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os
+          from pathlib import Path
+
+          dist = Path("dist-release")
+          ver = os.environ["REL_VERSION"]
+          tag = os.environ["REL_TAG"]
+          notes = os.environ["REL_NOTES"]
+          repo = os.environ["REPO"]
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+
+          win_meta = json.loads((dist / "windows-meta.json").read_text(encoding="utf-8-sig"))
+          and_meta = json.loads((dist / "android-meta.json").read_text(encoding="utf-8-sig"))
+
+          platforms = {}
+          sums = []
+
+          p = win_meta["portable"]
+          platforms["windows-x64"] = {
+              "url": f"{base_dl}/{p['filename']}",
+              "sha256": p["sha256"],
+              "size": p["size"],
+              "kind": p["kind"],
+              "filename": p["filename"],
+          }
+          sums.append(f"{p['sha256']}  {p['filename']}")
+
+          if "installer" in win_meta:
+              inst = win_meta["installer"]
+              platforms["windows-x64-installer"] = {
+                  "url": f"{base_dl}/{inst['filename']}",
+                  "sha256": inst["sha256"],
+                  "size": inst["size"],
+                  "kind": inst["kind"],
+                  "filename": inst["filename"],
+              }
+              sums.append(f"{inst['sha256']}  {inst['filename']}")
+
+          platforms["android-apk"] = {
+              "url": f"{base_dl}/{and_meta['filename']}",
+              "sha256": and_meta["sha256"],
+              "size": and_meta["size"],
+              "kind": and_meta["kind"],
+              "filename": and_meta["filename"],
+          }
+          sums.append(f"{and_meta['sha256']}  {and_meta['filename']}")
+
+          manifest = {
+              "version": ver,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": platforms,
+          }
+
+          (dist / "update.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          (dist / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          (dist / "windows-meta.json").unlink(missing_ok=True)
+          (dist / "android-meta.json").unlink(missing_ok=True)
+          print((dist / "update.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          REL_TAG: ${{ needs.prepare.outputs.tag }}
+          REL_NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="/tmp/release-notes.md"
+          printf '%s\n' "$REL_NOTES" > "$NOTES_FILE"
+
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" dist-release/* --clobber
+            gh release edit "$REL_TAG" --title "Price Changer v${REL_VERSION}" --notes-file "$NOTES_FILE" --latest
+          else
+            gh release create "$REL_TAG" dist-release/* \
+              --title "Price Changer v${REL_VERSION}" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
