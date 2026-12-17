@@ -44,6 +44,16 @@ pub struct SaveResult {
     pub bytes_written: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedOcrImage {
+    pub png_base64: String,
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub width: u32,
+    pub height: u32,
+}
+
 fn encode_png_data_url(img: &DynamicImage) -> Result<String, String> {
     let mut buf = Cursor::new(Vec::new());
     img.write_to(&mut buf, ImageFormat::Png)
@@ -291,6 +301,72 @@ fn analyze_image(
     Ok(analysis)
 }
 
+/// Preprocess the currently loaded image (gridline removal, Lanczos3 upscale, contrast/sharpen)
+/// and return a PNG base64 buffer for external/mobile OCR engines (e.g., Android tesseract4android).
+#[tauri::command]
+fn prepare_ocr_image(
+    roi: Option<BBox>,
+    preprocess: Option<PreprocessOptions>,
+    state: State<'_, AppState>,
+) -> Result<PreparedOcrImage, String> {
+    let img = {
+        let guard = state.0.lock().unwrap();
+        guard
+            .image
+            .clone()
+            .ok_or_else(|| "ابتدا یک تصویر جدول بارگذاری کنید.".to_string())?
+    };
+
+    let opts = preprocess.unwrap_or_default();
+    let (gray, scale, offset_x, offset_y) = preprocess_for_ocr(&img, roi, &opts);
+    let width = gray.width();
+    let height = gray.height();
+
+    let mut buf = Cursor::new(Vec::new());
+    DynamicImage::ImageLuma8(gray)
+        .write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| format!("خطا در آماده‌سازی تصویر برای OCR: {}", e))?;
+
+    Ok(PreparedOcrImage {
+        png_base64: BASE64.encode(buf.into_inner()),
+        scale,
+        offset_x,
+        offset_y,
+        width,
+        height,
+    })
+}
+
+/// Parse TSV output produced by mobile/external Tesseract OCR and run full table & price-column analysis.
+#[tauri::command]
+fn analyze_from_tsv(
+    tsv: String,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    formula: FormulaConfig,
+    state: State<'_, AppState>,
+) -> Result<TableAnalysis, String> {
+    let img = {
+        let guard = state.0.lock().unwrap();
+        guard
+            .image
+            .clone()
+            .ok_or_else(|| "ابتدا یک تصویر جدول بارگذاری کنید.".to_string())?
+    };
+
+    let mut words = parse_tesseract_tsv(&tsv, scale, offset_x, offset_y, 20.0);
+    if words.is_empty() {
+        words = parse_tesseract_tsv(&tsv, scale, offset_x, offset_y, 10.0);
+    }
+
+    let analysis = analyze_table(&img, &words, &formula);
+
+    let mut guard = state.0.lock().unwrap();
+    guard.analysis = Some(analysis.clone());
+    Ok(analysis)
+}
+
 #[tauri::command]
 fn select_price_col(
     col_index: usize,
@@ -409,6 +485,37 @@ fn save_excel_file(
     })
 }
 
+#[tauri::command]
+fn export_image_base64(
+    items: Vec<PriceItem>,
+    opts: RenderOptions,
+    format: OutputImageFormat,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let img = {
+        let guard = state.0.lock().unwrap();
+        guard
+            .image
+            .clone()
+            .ok_or_else(|| "تصویری بارگذاری نشده است.".to_string())?
+    };
+
+    let rendered = render_edited_image(&img, &items, &opts).map_err(|e| e.to_string())?;
+    let bytes = encode_image_bytes(&rendered, format).map_err(|e| e.to_string())?;
+    Ok(BASE64.encode(bytes))
+}
+
+#[tauri::command]
+fn export_excel_base64(
+    columns: Vec<TableColumn>,
+    items: Vec<PriceItem>,
+    formula: FormulaConfig,
+    opts: ExcelExportOptions,
+) -> Result<String, String> {
+    let bytes = export_excel_bytes(&columns, &items, &formula, &opts).map_err(|e| e.to_string())?;
+    Ok(BASE64.encode(bytes))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -421,14 +528,18 @@ pub fn run() {
             load_image_from_bytes,
             generate_sample_table_image,
             analyze_image,
+            prepare_ocr_image,
+            analyze_from_tsv,
             select_price_col,
             detect_box_bg,
             recalculate_prices,
             render_preview,
             save_edited_image,
+            export_image_base64,
             generate_text_output,
             save_text_file,
             save_excel_file,
+            export_excel_base64,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Price Changer");

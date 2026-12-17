@@ -1,0 +1,126 @@
+name: Build Android APK (Price Changer v2.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Target Android ABI (aarch64 covers 99% of modern phones and builds fastest)"
+        required: true
+        default: "aarch64"
+        type: choice
+        options:
+          - aarch64
+          - universal
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "price-changer/src/**"
+      - "price-changer/crates/**"
+      - "price-changer/src-tauri/**"
+      - "price-changer/android-overlay/**"
+      - ".github/workflows/build-android.yml"
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: price-changer/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Rust + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Configure Android SDK & NDK env
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_DIR" ] && [ -d "$SDK_DIR/ndk" ]; then
+            NDK_DIR=$(ls -d "$SDK_DIR/ndk"/* | sort -V | tail -n 1)
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using ANDROID_HOME=$SDK_DIR and NDK_HOME=$NDK_DIR"
+
+      - name: Install frontend dependencies
+        working-directory: price-changer
+        run: npm ci
+
+      - name: Initialize Tauri v2 Android project
+        working-directory: price-changer
+        run: npx tauri android init --ci --skip-targets-install
+
+      - name: Apply offline Persian OCR, Camera, Gallery & Share overlay
+        working-directory: price-changer
+        run: python3 android-overlay/patch_android.py
+
+      - name: Build Android Release APK
+        working-directory: price-changer
+        env:
+          ABI: ${{ github.event.inputs.abi || 'aarch64' }}
+        run: |
+          if [ "$ABI" = "universal" ]; then
+            npx tauri android build --apk --ci --target aarch64 --target armv7
+          else
+            npx tauri android build --apk --ci --target aarch64
+          fi
+
+      - name: Sign Release APK for direct phone installation
+        working-directory: price-changer
+        run: |
+          set -euo pipefail
+          APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK_IN" ]; then
+            echo "ERROR: No APK produced by Gradle build"
+            exit 1
+          fi
+          echo "Found built APK: $APK_IN"
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          KEYSTORE="/tmp/pricechanger-release.keystore"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -alias pricechanger \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass pricechanger123 -keypass pricechanger123 \
+            -dname "CN=PriceChanger, OU=Mobile, O=ChangePrice, L=Tehran, C=IR"
+
+          mkdir -p dist-android
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_IN" dist-android/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias pricechanger \
+            --ks-pass pass:pricechanger123 \
+            --key-pass pass:pricechanger123 \
+            --out dist-android/PriceChanger-v2.0-android.apk \
+            dist-android/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify dist-android/PriceChanger-v2.0-android.apk
+          rm -f dist-android/aligned.apk
+          ls -lh dist-android/PriceChanger-v2.0-android.apk
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PriceChanger-v2.0-Android-APK
+          path: price-changer/dist-android/PriceChanger-v2.0-android.apk
+          retention-days: 90

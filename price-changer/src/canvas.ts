@@ -32,6 +32,10 @@ export class ImageCanvasController {
   private dragCurrImg: { x: number; y: number } | null = null;
   private panStartScreen = { x: 0, y: 0 };
   private panOrigin = { x: 0, y: 0 };
+  private pinchStartDist = 0;
+  private pinchStartZoom = 1;
+  private pinchStartMid = { x: 0, y: 0 };
+  private pinchStartPan = { x: 0, y: 0 };
   private callbacks: CanvasCallbacks;
 
   constructor(canvas: HTMLCanvasElement, callbacks: CanvasCallbacks) {
@@ -249,6 +253,116 @@ export class ImageCanvasController {
         }
       }
     });
+
+    // Touch support (Android / tablets): 2-finger pinch zoom & pan, 1-finger tap/pan/draw
+    this.canvas.addEventListener(
+      "touchstart",
+      (e) => {
+        if (!this.origImg) return;
+        e.preventDefault();
+        if (e.touches.length === 2) {
+          this.dragging = false;
+          this.panning = false;
+          const [t1, t2] = [e.touches[0], e.touches[1]];
+          const rect = this.canvas.getBoundingClientRect();
+          this.pinchStartDist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY) || 1;
+          this.pinchStartZoom = this.zoom;
+          this.pinchStartMid = {
+            x: (t1.clientX + t2.clientX) / 2 - rect.left,
+            y: (t1.clientY + t2.clientY) / 2 - rect.top,
+          };
+          this.pinchStartPan = { x: this.panX, y: this.panY };
+          return;
+        }
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          const pt = this.screenToImg(t.clientX, t.clientY);
+          if (this.mode === "ocr_region" || this.mode === "manual_box") {
+            this.dragging = true;
+            this.dragStartImg = pt;
+            this.dragCurrImg = pt;
+            this.draw();
+            return;
+          }
+          const hitItem = this.items.find(
+            (it) => pt.x >= it.bbox.x1 && pt.x <= it.bbox.x2 && pt.y >= it.bbox.y1 && pt.y <= it.bbox.y2
+          );
+          if (hitItem) {
+            this.selectedItemId = hitItem.id;
+            this.callbacks.onSelectItem(hitItem);
+            this.draw();
+            return;
+          }
+          if (pt.y >= -36 / this.zoom && pt.y <= 36 / this.zoom) {
+            const hitCol = this.columns.find((c) => pt.x >= c.x1 && pt.x <= c.x2);
+            if (hitCol) {
+              this.callbacks.onSelectColumn(hitCol.index);
+              return;
+            }
+          }
+          this.panning = true;
+          this.panStartScreen = { x: t.clientX, y: t.clientY };
+          this.panOrigin = { x: this.panX, y: this.panY };
+        }
+      },
+      { passive: false }
+    );
+
+    this.canvas.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!this.origImg) return;
+        e.preventDefault();
+        if (e.touches.length === 2 && this.pinchStartDist > 0) {
+          const [t1, t2] = [e.touches[0], e.touches[1]];
+          const rect = this.canvas.getBoundingClientRect();
+          const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+          const midX = (t1.clientX + t2.clientX) / 2 - rect.left;
+          const midY = (t1.clientY + t2.clientY) / 2 - rect.top;
+          const nextZoom = Math.max(0.15, Math.min(6, this.pinchStartZoom * (dist / this.pinchStartDist)));
+          const scaleRatio = nextZoom / this.pinchStartZoom;
+          this.zoom = nextZoom;
+          this.panX = midX - (this.pinchStartMid.x - this.pinchStartPan.x) * scaleRatio;
+          this.panY = midY - (this.pinchStartMid.y - this.pinchStartPan.y) * scaleRatio;
+          this.draw();
+          return;
+        }
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          if (this.panning) {
+            this.panX = this.panOrigin.x + (t.clientX - this.panStartScreen.x);
+            this.panY = this.panOrigin.y + (t.clientY - this.panStartScreen.y);
+            this.draw();
+          } else if (this.dragging) {
+            this.dragCurrImg = this.screenToImg(t.clientX, t.clientY);
+            this.draw();
+          }
+        }
+      },
+      { passive: false }
+    );
+
+    const endTouch = () => {
+      this.pinchStartDist = 0;
+      if (this.panning) this.panning = false;
+      if (this.dragging && this.dragStartImg && this.dragCurrImg && this.origImg) {
+        this.dragging = false;
+        const x1 = Math.max(0, Math.min(this.dragStartImg.x, this.dragCurrImg.x));
+        const y1 = Math.max(0, Math.min(this.dragStartImg.y, this.dragCurrImg.y));
+        const x2 = Math.min(this.origImg.naturalWidth, Math.max(this.dragStartImg.x, this.dragCurrImg.x));
+        const y2 = Math.min(this.origImg.naturalHeight, Math.max(this.dragStartImg.y, this.dragCurrImg.y));
+        this.dragStartImg = null;
+        this.dragCurrImg = null;
+        this.draw();
+        if (x2 - x1 >= 10 && y2 - y1 >= 10) {
+          const bbox: BBox = { x1, y1, x2, y2 };
+          if (this.mode === "ocr_region") this.callbacks.onRegionSelected(bbox);
+          else if (this.mode === "manual_box") this.callbacks.onManualBoxDrawn(bbox);
+        }
+      }
+    };
+    this.canvas.addEventListener("touchend", endTouch);
+    this.canvas.addEventListener("touchcancel", endTouch);
   }
 
   public draw() {

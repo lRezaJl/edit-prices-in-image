@@ -1,6 +1,14 @@
 $ErrorActionPreference = "Stop"
-$cargoBin = if ($env:CARGO_HOME) { "$env:CARGO_HOME\bin" } else { "$env:USERPROFILE\.cargo\bin" }
-$mingwRoot = if ($env:CARGO_HOME) { "$env:CARGO_HOME\llvm-mingw" } else { "$env:USERPROFILE\.cargo\llvm-mingw" }
+if (-not $env:CARGO_HOME -or -not (Test-Path "$env:CARGO_HOME\bin")) {
+    if (Test-Path "D:\RustTools\.cargo\bin") { $env:CARGO_HOME = "D:\RustTools\.cargo" }
+    else { $env:CARGO_HOME = "$env:USERPROFILE\.cargo" }
+}
+if (-not $env:RUSTUP_HOME -or -not (Test-Path $env:RUSTUP_HOME)) {
+    if (Test-Path "D:\RustTools\.rustup") { $env:RUSTUP_HOME = "D:\RustTools\.rustup" }
+    else { $env:RUSTUP_HOME = "$env:USERPROFILE\.rustup" }
+}
+$cargoBin = "$env:CARGO_HOME\bin"
+$mingwRoot = "$env:CARGO_HOME\llvm-mingw"
 $mingwBin = (Get-ChildItem $mingwRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
 if ($mingwBin) { $mingwBin = Join-Path $mingwBin "bin" }
 $env:PATH = "$cargoBin;$mingwBin;$env:PATH"

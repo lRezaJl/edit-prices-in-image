@@ -1,5 +1,5 @@
 import "./styles.css";
-import { api } from "./api";
+import { api, encodeUtf8Base64 } from "./api";
 import { ImageCanvasController, type CanvasMode } from "./canvas";
 import {
   applyFormulaPreview,
@@ -244,9 +244,11 @@ function mountShell() {
       </div>
 
       <div class="toolbar-group">
-        <button id="btn-open" class="btn btn-primary">📂 باز کردن تصویر</button>
+        ${api.isAndroid() ? `<button id="btn-camera" class="btn btn-primary">📷 دوربین</button>` : ""}
+        <button id="btn-open" class="btn ${api.isAndroid() ? "" : "btn-primary"}">${api.isAndroid() ? "🖼️ گالری" : "📂 باز کردن تصویر"}</button>
         <button id="btn-sample" class="btn">🧪 جدول نمونه</button>
         <button id="btn-analyze" class="btn btn-accent-soft" disabled>✨ تحلیل هوشمند جدول</button>
+        <button id="btn-toggle-sidebar" class="btn mobile-only">⚙️ تنظیمات</button>
         <button id="btn-mode-ocr" class="btn" title="انتخاب ناحیه دلخواه برای OCR">🔍 ناحیه OCR</button>
         <button id="btn-mode-manual" class="btn" title="افزودن باکس قیمت دستی">➕ باکس دستی</button>
         <button id="btn-undo" class="btn btn-sm" disabled title="بازگشت (Ctrl+Z)">↶</button>
@@ -396,6 +398,7 @@ function mountShell() {
             <button id="btn-save-png" class="btn btn-primary" disabled>💾 ذخیره PNG</button>
             <button id="btn-save-jpg" class="btn" disabled>🖼️ ذخیره JPG</button>
           </div>
+          ${api.isAndroid() ? `<button id="btn-share-img" class="btn btn-accent-soft" disabled>📤 اشتراک‌گذاری تصویر</button>` : ""}
         </section>
       </aside>
 
@@ -446,7 +449,8 @@ function mountShell() {
                 از سیستم باز کنید یا برای آزمایش فوری روی «جدول نمونه» کلیک کنید.
               </p>
               <div class="toolbar-group">
-                <button id="btn-drop-open" class="btn btn-primary">📂 انتخاب تصویر از سیستم</button>
+                ${api.isAndroid() ? `<button id="btn-drop-camera" class="btn btn-primary">📷 عکس با دوربین</button>` : ""}
+                <button id="btn-drop-open" class="btn ${api.isAndroid() ? "" : "btn-primary"}">${api.isAndroid() ? "🖼️ انتخاب از گالری" : "📂 انتخاب تصویر از سیستم"}</button>
                 <button id="btn-drop-sample" class="btn">🧪 ساخت جدول نمونه برای تست</button>
               </div>
             </div>
@@ -496,6 +500,7 @@ function mountShell() {
               <input id="inp-txt-currency" class="input" style="width:110px" value="تومان" placeholder="واحد پول" />
               <div class="toolbar-group" style="margin-right:auto;">
                 <button id="btn-copy-text" class="btn btn-primary">📋 کپی متن</button>
+                ${api.isAndroid() ? `<button id="btn-share-text" class="btn btn-accent-soft">📤 اشتراک متن</button>` : ""}
                 <button id="btn-save-text" class="btn">💾 ذخیره فایل</button>
               </div>
             </div>
@@ -521,7 +526,10 @@ function mountShell() {
               </label>
               <input id="inp-xl-sheet" class="input" style="width:140px" value="لیست قیمت" placeholder="نام شیت" />
               <input id="inp-xl-currency" class="input" style="width:105px" value="تومان" placeholder="واحد" />
-              <button id="btn-save-excel" class="btn btn-primary" style="margin-right:auto;" disabled>📊 ذخیره فایل اکسل (.xlsx)</button>
+              <div class="toolbar-group" style="margin-right:auto;">
+                <button id="btn-save-excel" class="btn btn-primary" disabled>📊 ذخیره فایل اکسل (.xlsx)</button>
+                ${api.isAndroid() ? `<button id="btn-share-excel" class="btn btn-accent-soft" disabled>📤 اشتراک اکسل</button>` : ""}
+              </div>
             </div>
             <div class="card" style="flex:1;overflow:auto;">
               <div class="card-title"><span>پیش‌نمایش ساختار شیت اکسل (راست‌به‌چپ RTL)</span></div>
@@ -668,7 +676,7 @@ function renderTableAndExports() {
   if (badge) badge.textContent = formatNum(activeItems.length, "persian", false);
 
   const hasItems = state.items.length > 0;
-  (["btn-save-png", "btn-save-jpg", "btn-save-excel", "btn-quick-excel"] as const).forEach(
+  (["btn-save-png", "btn-save-jpg", "btn-share-img", "btn-save-excel", "btn-share-excel", "btn-quick-excel"] as const).forEach(
     (id) => {
       const b = document.getElementById(id) as HTMLButtonElement | null;
       if (b) b.disabled = !hasItems || !state.imageInfo;
@@ -1023,12 +1031,27 @@ async function loadFileFromBlob(file: File) {
   reader.readAsDataURL(file);
 }
 
-async function saveImageFlow(format: OutputImageFormat) {
+async function saveImageFlow(format: OutputImageFormat, shareNow = false) {
   const ext = format === "png" ? "png" : "jpg";
+  const mime = format === "png" ? "image/png" : "image/jpeg";
   const base = (state.imageInfo?.filename ?? "prices").replace(/\.[^.]+$/, "");
+  const fileName = `${base}_updated.${ext}`;
+
+  if (api.isAndroid()) {
+    try {
+      const b64 = await api.exportImageBase64(state.items, state.renderOpts, format);
+      const res = await api.saveOrShareAndroidFile(b64, fileName, mime, shareNow);
+      showToast(shareNow ? "آماده اشتراک‌گذاری تصویر" : `ذخیره شد در ${res.path}`);
+      setStatus(`ذخیره شد: ${res.path}`);
+    } catch (err) {
+      showToast(`خطا در ذخیره تصویر: ${err}`);
+    }
+    return;
+  }
+
   const path = await api.pickSavePath(
     "ذخیره تصویر اصلاح‌شده",
-    `${base}_updated.${ext}`,
+    fileName,
     format === "png" ? "تصویر PNG" : "تصویر JPEG",
     [ext]
   );
@@ -1042,11 +1065,35 @@ async function saveImageFlow(format: OutputImageFormat) {
   }
 }
 
-async function saveExcelFlow() {
+async function saveExcelFlow(shareNow = false) {
   const base = (state.imageInfo?.filename ?? "prices").replace(/\.[^.]+$/, "");
+  const fileName = `${base}_prices.xlsx`;
+
+  if (api.isAndroid()) {
+    try {
+      const b64 = await api.exportExcelBase64(
+        state.analysis?.columns ?? [],
+        state.items,
+        state.formula,
+        state.excelOpts
+      );
+      const res = await api.saveOrShareAndroidFile(
+        b64,
+        fileName,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        shareNow
+      );
+      showToast(shareNow ? "آماده اشتراک‌گذاری اکسل" : `فایل اکسل ذخیره شد در ${res.path}`);
+      setStatus(`فایل اکسل ذخیره شد: ${res.path}`);
+    } catch (err) {
+      showToast(`خطا در ذخیره اکسل: ${err}`);
+    }
+    return;
+  }
+
   const path = await api.pickSavePath(
     "ذخیره خروجی اکسل",
-    `${base}_prices.xlsx`,
+    fileName,
     "فایل اکسل (XLSX)",
     ["xlsx"]
   );
@@ -1079,7 +1126,33 @@ function bindUIEvents() {
   });
 
   // Topbar actions
+  const cameraAction = async () => {
+    try {
+      const pic = await api.captureCameraAndroid();
+      if (!pic) return;
+      const info = await api.loadImageFromBytes(pic.base64, pic.filename);
+      await handleImageLoaded(info);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+  const camBtn = document.getElementById("btn-camera");
+  if (camBtn) camBtn.onclick = cameraAction;
+  const dropCamBtn = document.getElementById("btn-drop-camera");
+  if (dropCamBtn) dropCamBtn.onclick = cameraAction;
+
   const openAction = async () => {
+    if (api.isAndroid()) {
+      try {
+        const pic = await api.pickGalleryAndroid();
+        if (!pic) return;
+        const info = await api.loadImageFromBytes(pic.base64, pic.filename);
+        await handleImageLoaded(info);
+      } catch (err) {
+        showToast(String(err));
+      }
+      return;
+    }
     const path = await api.pickImageFile();
     if (!path) return;
     try {
@@ -1091,6 +1164,14 @@ function bindUIEvents() {
   };
   document.getElementById("btn-open")!.onclick = openAction;
   document.getElementById("btn-drop-open")!.onclick = openAction;
+
+  const sidebarToggle = document.getElementById("btn-toggle-sidebar");
+  if (sidebarToggle) {
+    sidebarToggle.onclick = () => {
+      document.querySelector(".sidebar")?.classList.toggle("collapsed");
+      window.setTimeout(() => canvasCtrl?.fitToView(), 60);
+    };
+  }
 
   const sampleAction = async () => {
     try {
@@ -1292,10 +1373,14 @@ function bindUIEvents() {
   });
 
   // Save image & Excel buttons
-  document.getElementById("btn-save-png")!.onclick = () => void saveImageFlow("png");
-  document.getElementById("btn-save-jpg")!.onclick = () => void saveImageFlow("jpeg");
-  document.getElementById("btn-save-excel")!.onclick = () => void saveExcelFlow();
-  document.getElementById("btn-quick-excel")!.onclick = () => void saveExcelFlow();
+  document.getElementById("btn-save-png")!.onclick = () => void saveImageFlow("png", false);
+  document.getElementById("btn-save-jpg")!.onclick = () => void saveImageFlow("jpeg", false);
+  const shareImgBtn = document.getElementById("btn-share-img");
+  if (shareImgBtn) shareImgBtn.onclick = () => void saveImageFlow("png", true);
+  document.getElementById("btn-save-excel")!.onclick = () => void saveExcelFlow(false);
+  const shareExcelBtn = document.getElementById("btn-share-excel");
+  if (shareExcelBtn) shareExcelBtn.onclick = () => void saveExcelFlow(true);
+  document.getElementById("btn-quick-excel")!.onclick = () => void saveExcelFlow(false);
 
   // Text export controls
   document.querySelectorAll<HTMLButtonElement>("[data-text-fmt]").forEach((btn) => {
@@ -1333,11 +1418,35 @@ function bindUIEvents() {
     }
   };
 
+  const shareTxtBtn = document.getElementById("btn-share-text");
+  if (shareTxtBtn) {
+    shareTxtBtn.onclick = () => {
+      if (!state.textPreview.trim()) return;
+      api.shareAndroidText(state.textPreview);
+    };
+  }
+
   document.getElementById("btn-save-text")!.onclick = async () => {
     const ext = state.textOpts.format === "csv" ? "csv" : "txt";
+    const fileName = `prices_list.${ext}`;
+    if (api.isAndroid()) {
+      try {
+        const mime = ext === "csv" ? "text/csv" : "text/plain";
+        const res = await api.saveOrShareAndroidFile(
+          encodeUtf8Base64(state.textPreview),
+          fileName,
+          mime,
+          false
+        );
+        showToast(`فایل متنی ذخیره شد در ${res.path}`);
+      } catch (err) {
+        showToast(String(err));
+      }
+      return;
+    }
     const path = await api.pickSavePath(
       "ذخیره خروجی متنی",
-      `prices_list.${ext}`,
+      fileName,
       ext === "csv" ? "فایل CSV" : "فایل متنی",
       [ext]
     );

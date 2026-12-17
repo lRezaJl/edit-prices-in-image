@@ -1,6 +1,8 @@
 node_modules/
 dist/
 dist-windows/
+dist-android/
+src-tauri/gen/android/
 target/
 *.log
 .DS_Store

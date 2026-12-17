@@ -1,6 +1,14 @@
 $ErrorActionPreference = "Stop"
-$cargoBin = if ($env:CARGO_HOME) { "$env:CARGO_HOME\bin" } else { "$env:USERPROFILE\.cargo\bin" }
-$mingwRoot = if ($env:CARGO_HOME) { "$env:CARGO_HOME\llvm-mingw" } else { "$env:USERPROFILE\.cargo\llvm-mingw" }
+if (-not $env:CARGO_HOME -or -not (Test-Path "$env:CARGO_HOME\bin")) {
+    if (Test-Path "D:\RustTools\.cargo\bin") { $env:CARGO_HOME = "D:\RustTools\.cargo" }
+    else { $env:CARGO_HOME = "$env:USERPROFILE\.cargo" }
+}
+if (-not $env:RUSTUP_HOME -or -not (Test-Path $env:RUSTUP_HOME)) {
+    if (Test-Path "D:\RustTools\.rustup") { $env:RUSTUP_HOME = "D:\RustTools\.rustup" }
+    else { $env:RUSTUP_HOME = "$env:USERPROFILE\.rustup" }
+}
+$cargoBin = "$env:CARGO_HOME\bin"
+$mingwRoot = "$env:CARGO_HOME\llvm-mingw"
 $mingwBin = (Get-ChildItem $mingwRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
 if ($mingwBin) { $mingwBin = Join-Path $mingwBin "bin" }
 $env:PATH = "$cargoBin;$mingwBin;$env:PATH"
@@ -10,8 +18,8 @@ Set-Location $PSScriptRoot
 Write-Host "[1/3] Building frontend (Vite + TypeScript)..." -ForegroundColor Cyan
 npm run build
 
-Write-Host "[2/3] Building Rust + Tauri v2 release binary..." -ForegroundColor Cyan
-cargo build --release -p price-changer
+Write-Host "[2/3] Building Rust + Tauri v2 release binary (with embedded frontend)..." -ForegroundColor Cyan
+cargo build --release -p price-changer --features custom-protocol
 
 Write-Host "[3/3] Packaging portable dist-windows folder..." -ForegroundColor Cyan
 $outDir = Join-Path $PSScriptRoot "dist-windows"
