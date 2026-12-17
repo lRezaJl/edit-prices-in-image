@@ -294,6 +294,44 @@ class MainActivity : TauriActivity() {
             }
         }
 
+        private fun extractTsvFromTess(tess: TessBaseAPI): Pair<String, Int> {
+            // Trigger recognition so ResultIterator is populated
+            tess.getUTF8Text()
+            val sb = StringBuilder()
+            sb.append("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n")
+            val iterator = tess.getResultIterator() ?: return Pair(sb.toString(), 0)
+            val level = TessBaseAPI.PageIteratorLevel.RIL_WORD
+            var wordIdx = 0
+            try {
+                iterator.begin()
+                do {
+                    val rawWord = iterator.getUTF8Text(level)
+                    val rect = iterator.getBoundingRect(level)
+                    val conf = iterator.confidence(level)
+                    val clean = rawWord
+                        ?.replace('\t', ' ')
+                        ?.replace('\r', ' ')
+                        ?.replace('\n', ' ')
+                        ?.trim()
+                    if (!clean.isNullOrEmpty() && rect != null && rect.width() > 0 && rect.height() > 0) {
+                        wordIdx++
+                        val confStr = String.format(java.util.Locale.US, "%.2f", conf)
+                        sb.append("5\t1\t1\t1\t1\t")
+                            .append(wordIdx).append('\t')
+                            .append(rect.left).append('\t')
+                            .append(rect.top).append('\t')
+                            .append(rect.width()).append('\t')
+                            .append(rect.height()).append('\t')
+                            .append(confStr).append('\t')
+                            .append(clean).append('\n')
+                    }
+                } while (iterator.next(level))
+            } finally {
+                iterator.delete()
+            }
+            return Pair(sb.toString(), wordIdx)
+        }
+
         @JavascriptInterface
         fun runOcrTsv(reqId: String, base64Png: String, lang: String, psm: Int) {
             bgExecutor.execute {
@@ -317,18 +355,14 @@ class MainActivity : TauriActivity() {
 
                         tess.pageSegMode = psm
                         tess.setImage(bmp)
-                        var tsv = tess.getTsvText(0) ?: ""
+                        var (tsv, wordCount) = extractTsvFromTess(tess)
 
                         // If uniform block mode returned almost no words, retry sparse text mode (PSM 11)
-                        val wordLines = tsv.lines().count { line ->
-                            val cols = line.split('\t')
-                            cols.size >= 12 && cols[0] == "5" && cols[11].isNotBlank()
-                        }
-                        if (wordLines < 2 && psm != TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT) {
+                        if (wordCount < 2 && psm != TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT) {
                             tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
                             tess.setImage(bmp)
-                            val sparseTsv = tess.getTsvText(0) ?: ""
-                            if (sparseTsv.length > tsv.length) {
+                            val (sparseTsv, sparseCount) = extractTsvFromTess(tess)
+                            if (sparseCount > wordCount) {
                                 tsv = sparseTsv
                             }
                         }
