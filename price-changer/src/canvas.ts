@@ -7,6 +7,8 @@ export interface CanvasCallbacks {
   onSelectColumn: (colIndex: number) => void;
   onRegionSelected: (bbox: BBox) => void;
   onManualBoxDrawn: (bbox: BBox) => void;
+  onZoomChange?: (zoomPercent: number) => void;
+  onCompareRatioChange?: (ratio: number) => void;
 }
 
 export class ImageCanvasController {
@@ -28,14 +30,21 @@ export class ImageCanvasController {
 
   private dragging = false;
   private panning = false;
+  private draggingCompare = false;
   private dragStartImg: { x: number; y: number } | null = null;
   private dragCurrImg: { x: number; y: number } | null = null;
   private panStartScreen = { x: 0, y: 0 };
   private panOrigin = { x: 0, y: 0 };
+  private touchMoved = false;
+  private touchStartPos = { x: 0, y: 0 };
+  private lastTapTime = 0;
+  private lastTapPos = { x: 0, y: 0 };
+
   private pinchStartDist = 0;
   private pinchStartZoom = 1;
   private pinchStartMid = { x: 0, y: 0 };
   private pinchStartPan = { x: 0, y: 0 };
+  private resizeObserver: ResizeObserver | null = null;
   private callbacks: CanvasCallbacks;
 
   constructor(canvas: HTMLCanvasElement, callbacks: CanvasCallbacks) {
@@ -49,8 +58,7 @@ export class ImageCanvasController {
 
   public setMode(mode: CanvasMode) {
     this.mode = mode;
-    this.canvas.style.cursor =
-      mode === "inspect" ? "grab" : "crosshair";
+    this.canvas.style.cursor = mode === "inspect" ? "grab" : "crosshair";
   }
 
   public setCompare(enabled: boolean, ratio?: number) {
@@ -82,16 +90,21 @@ export class ImageCanvasController {
     this.draw();
   }
 
-  public zoomBy(factor: number) {
+  public getZoomPercent(): number {
+    return Math.round(this.zoom * 100);
+  }
+
+  public zoomBy(factor: number, centerClient?: { x: number; y: number }) {
     if (!this.origImg) return;
     const rect = this.canvas.getBoundingClientRect();
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
+    const cx = centerClient ? centerClient.x - rect.left : rect.width / 2;
+    const cy = centerClient ? centerClient.y - rect.top : rect.height / 2;
     const nextZoom = Math.max(0.15, Math.min(6, this.zoom * factor));
     const scaleChange = nextZoom / this.zoom;
     this.panX = cx - (cx - this.panX) * scaleChange;
     this.panY = cy - (cy - this.panY) * scaleChange;
     this.zoom = nextZoom;
+    this.notifyZoom();
     this.draw();
   }
 
@@ -103,12 +116,13 @@ export class ImageCanvasController {
     }
     const cw = this.canvas.clientWidth || 800;
     const ch = this.canvas.clientHeight || 540;
-    const pad = 28;
+    const pad = cw < 560 ? 14 : 28;
     const scaleX = (cw - pad * 2) / this.origImg.naturalWidth;
     const scaleY = (ch - pad * 2) / this.origImg.naturalHeight;
     this.zoom = Math.max(0.15, Math.min(2.2, Math.min(scaleX, scaleY)));
     this.panX = (cw - this.origImg.naturalWidth * this.zoom) / 2;
     this.panY = (ch - this.origImg.naturalHeight * this.zoom) / 2;
+    this.notifyZoom();
     this.draw();
   }
 
@@ -117,11 +131,18 @@ export class ImageCanvasController {
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
     if (w <= 0 || h <= 0) return;
-    if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
+    if (
+      this.canvas.width !== Math.round(w * dpr) ||
+      this.canvas.height !== Math.round(h * dpr)
+    ) {
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+  }
+
+  private notifyZoom() {
+    this.callbacks.onZoomChange?.(Math.round(this.zoom * 100));
   }
 
   private loadImg(src: string): Promise<HTMLImageElement> {
@@ -143,7 +164,53 @@ export class ImageCanvasController {
     };
   }
 
+  private isNearCompareDivider(clientX: number, tolerancePx = 22): boolean {
+    if (!this.compareEnabled || !this.origImg || !this.editedImg) return false;
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const dividerScreenX = this.panX + this.origImg.naturalWidth * this.compareRatio * this.zoom;
+    return Math.abs(sx - dividerScreenX) <= tolerancePx;
+  }
+
+  private updateCompareFromClientX(clientX: number) {
+    if (!this.origImg) return;
+    const pt = this.screenToImg(clientX, 0);
+    const ratio = Math.max(0, Math.min(1, pt.x / this.origImg.naturalWidth));
+    this.compareRatio = ratio;
+    this.callbacks.onCompareRatioChange?.(ratio);
+    this.draw();
+  }
+
+  private hitTestItem(pt: { x: number; y: number }, extraScreenPx: number): PriceItem | undefined {
+    const pad = extraScreenPx / Math.max(this.zoom, 0.25);
+    // Prefer exact hit first
+    const exact = this.items.find(
+      (it) =>
+        pt.x >= it.bbox.x1 &&
+        pt.x <= it.bbox.x2 &&
+        pt.y >= it.bbox.y1 &&
+        pt.y <= it.bbox.y2
+    );
+    if (exact || extraScreenPx <= 0) return exact;
+
+    return this.items.find(
+      (it) =>
+        pt.x >= it.bbox.x1 - pad &&
+        pt.x <= it.bbox.x2 + pad &&
+        pt.y >= it.bbox.y1 - pad &&
+        pt.y <= it.bbox.y2 + pad
+    );
+  }
+
   private bindEvents() {
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.resizeCanvas();
+        this.draw();
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
+
     window.addEventListener("resize", () => {
       this.resizeCanvas();
       this.draw();
@@ -154,22 +221,33 @@ export class ImageCanvasController {
       (e) => {
         if (!this.origImg) return;
         e.preventDefault();
-        const rect = this.canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
         const factor = e.deltaY < 0 ? 1.12 : 0.89;
-        const nextZoom = Math.max(0.15, Math.min(6, this.zoom * factor));
-        const sc = nextZoom / this.zoom;
-        this.panX = mx - (mx - this.panX) * sc;
-        this.panY = my - (my - this.panY) * sc;
-        this.zoom = nextZoom;
-        this.draw();
+        this.zoomBy(factor, { x: e.clientX, y: e.clientY });
       },
       { passive: false }
     );
 
+    this.canvas.addEventListener("dblclick", (e) => {
+      if (!this.origImg || this.mode !== "inspect") return;
+      const pt = this.screenToImg(e.clientX, e.clientY);
+      if (this.hitTestItem(pt, 0)) return;
+      if (this.zoom > 1.25) {
+        this.fitToView();
+      } else {
+        this.zoomBy(1.75, { x: e.clientX, y: e.clientY });
+      }
+    });
+
     this.canvas.addEventListener("mousedown", (e) => {
       if (!this.origImg) return;
+
+      if (e.button === 0 && this.isNearCompareDivider(e.clientX, 16)) {
+        this.draggingCompare = true;
+        this.canvas.style.cursor = "ew-resize";
+        this.updateCompareFromClientX(e.clientX);
+        return;
+      }
+
       const pt = this.screenToImg(e.clientX, e.clientY);
 
       if (e.button === 1 || (e.button === 0 && this.mode === "inspect" && e.altKey)) {
@@ -189,9 +267,7 @@ export class ImageCanvasController {
       }
 
       // Inspect mode: check if clicking a price box first
-      const hitItem = this.items.find(
-        (it) => pt.x >= it.bbox.x1 && pt.x <= it.bbox.x2 && pt.y >= it.bbox.y1 && pt.y <= it.bbox.y2
-      );
+      const hitItem = this.hitTestItem(pt, 3);
       if (hitItem) {
         this.selectedItemId = hitItem.id;
         this.callbacks.onSelectItem(hitItem);
@@ -216,6 +292,10 @@ export class ImageCanvasController {
     });
 
     window.addEventListener("mousemove", (e) => {
+      if (this.draggingCompare) {
+        this.updateCompareFromClientX(e.clientX);
+        return;
+      }
       if (this.panning) {
         this.panX = this.panOrigin.x + (e.clientX - this.panStartScreen.x);
         this.panY = this.panOrigin.y + (e.clientY - this.panStartScreen.y);
@@ -225,10 +305,23 @@ export class ImageCanvasController {
       if (this.dragging) {
         this.dragCurrImg = this.screenToImg(e.clientX, e.clientY);
         this.draw();
+        return;
+      }
+      if (this.mode === "inspect" && this.origImg) {
+        if (this.isNearCompareDivider(e.clientX, 16)) {
+          this.canvas.style.cursor = "ew-resize";
+        } else {
+          const pt = this.screenToImg(e.clientX, e.clientY);
+          this.canvas.style.cursor = this.hitTestItem(pt, 3) ? "pointer" : "grab";
+        }
       }
     });
 
     window.addEventListener("mouseup", () => {
+      if (this.draggingCompare) {
+        this.draggingCompare = false;
+        this.canvas.style.cursor = this.mode === "inspect" ? "grab" : "crosshair";
+      }
       if (this.panning) {
         this.panning = false;
         this.canvas.style.cursor = this.mode === "inspect" ? "grab" : "crosshair";
@@ -237,8 +330,14 @@ export class ImageCanvasController {
         this.dragging = false;
         const x1 = Math.max(0, Math.min(this.dragStartImg.x, this.dragCurrImg.x));
         const y1 = Math.max(0, Math.min(this.dragStartImg.y, this.dragCurrImg.y));
-        const x2 = Math.min(this.origImg.naturalWidth, Math.max(this.dragStartImg.x, this.dragCurrImg.x));
-        const y2 = Math.min(this.origImg.naturalHeight, Math.max(this.dragStartImg.y, this.dragCurrImg.y));
+        const x2 = Math.min(
+          this.origImg.naturalWidth,
+          Math.max(this.dragStartImg.x, this.dragCurrImg.x)
+        );
+        const y2 = Math.min(
+          this.origImg.naturalHeight,
+          Math.max(this.dragStartImg.y, this.dragCurrImg.y)
+        );
         this.dragStartImg = null;
         this.dragCurrImg = null;
         this.draw();
@@ -254,7 +353,7 @@ export class ImageCanvasController {
       }
     });
 
-    // Touch support (Android / tablets): 2-finger pinch zoom & pan, 1-finger tap/pan/draw
+    // Touch support (Android / tablets): 2-finger pinch zoom & pan, 1-finger tap/pan/draw/compare
     this.canvas.addEventListener(
       "touchstart",
       (e) => {
@@ -263,6 +362,8 @@ export class ImageCanvasController {
         if (e.touches.length === 2) {
           this.dragging = false;
           this.panning = false;
+          this.draggingCompare = false;
+          this.touchMoved = true;
           const [t1, t2] = [e.touches[0], e.touches[1]];
           const rect = this.canvas.getBoundingClientRect();
           this.pinchStartDist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY) || 1;
@@ -276,6 +377,15 @@ export class ImageCanvasController {
         }
         if (e.touches.length === 1) {
           const t = e.touches[0];
+          this.touchMoved = false;
+          this.touchStartPos = { x: t.clientX, y: t.clientY };
+
+          if (this.isNearCompareDivider(t.clientX, 28)) {
+            this.draggingCompare = true;
+            this.updateCompareFromClientX(t.clientX);
+            return;
+          }
+
           const pt = this.screenToImg(t.clientX, t.clientY);
           if (this.mode === "ocr_region" || this.mode === "manual_box") {
             this.dragging = true;
@@ -284,22 +394,8 @@ export class ImageCanvasController {
             this.draw();
             return;
           }
-          const hitItem = this.items.find(
-            (it) => pt.x >= it.bbox.x1 && pt.x <= it.bbox.x2 && pt.y >= it.bbox.y1 && pt.y <= it.bbox.y2
-          );
-          if (hitItem) {
-            this.selectedItemId = hitItem.id;
-            this.callbacks.onSelectItem(hitItem);
-            this.draw();
-            return;
-          }
-          if (pt.y >= -36 / this.zoom && pt.y <= 36 / this.zoom) {
-            const hitCol = this.columns.find((c) => pt.x >= c.x1 && pt.x <= c.x2);
-            if (hitCol) {
-              this.callbacks.onSelectColumn(hitCol.index);
-              return;
-            }
-          }
+
+          // Start panning smoothly; if finger lifts without moving, treat as tap in touchend
           this.panning = true;
           this.panStartScreen = { x: t.clientX, y: t.clientY };
           this.panOrigin = { x: this.panX, y: this.panY };
@@ -319,17 +415,29 @@ export class ImageCanvasController {
           const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
           const midX = (t1.clientX + t2.clientX) / 2 - rect.left;
           const midY = (t1.clientY + t2.clientY) / 2 - rect.top;
-          const nextZoom = Math.max(0.15, Math.min(6, this.pinchStartZoom * (dist / this.pinchStartDist)));
+          const nextZoom = Math.max(
+            0.15,
+            Math.min(6, this.pinchStartZoom * (dist / this.pinchStartDist))
+          );
           const scaleRatio = nextZoom / this.pinchStartZoom;
           this.zoom = nextZoom;
           this.panX = midX - (this.pinchStartMid.x - this.pinchStartPan.x) * scaleRatio;
           this.panY = midY - (this.pinchStartMid.y - this.pinchStartPan.y) * scaleRatio;
+          this.notifyZoom();
           this.draw();
           return;
         }
         if (e.touches.length === 1) {
           const t = e.touches[0];
-          if (this.panning) {
+          const movedDist = Math.hypot(
+            t.clientX - this.touchStartPos.x,
+            t.clientY - this.touchStartPos.y
+          );
+          if (movedDist > 8) this.touchMoved = true;
+
+          if (this.draggingCompare) {
+            this.updateCompareFromClientX(t.clientX);
+          } else if (this.panning && this.touchMoved) {
             this.panX = this.panOrigin.x + (t.clientX - this.panStartScreen.x);
             this.panY = this.panOrigin.y + (t.clientY - this.panStartScreen.y);
             this.draw();
@@ -342,15 +450,63 @@ export class ImageCanvasController {
       { passive: false }
     );
 
-    const endTouch = () => {
+    const endTouch = (e: TouchEvent) => {
+      const wasCompare = this.draggingCompare;
+      const wasPanning = this.panning;
       this.pinchStartDist = 0;
-      if (this.panning) this.panning = false;
+      this.draggingCompare = false;
+      this.panning = false;
+
+      // Tap handling in inspect mode (no drag occurred)
+      if (
+        !wasCompare &&
+        wasPanning &&
+        !this.touchMoved &&
+        this.mode === "inspect" &&
+        e.changedTouches.length === 1
+      ) {
+        const t = e.changedTouches[0];
+        const pt = this.screenToImg(t.clientX, t.clientY);
+        const hitItem = this.hitTestItem(pt, 10);
+        if (hitItem) {
+          this.selectedItemId = hitItem.id;
+          this.callbacks.onSelectItem(hitItem);
+          this.draw();
+        } else if (pt.y >= -40 / this.zoom && pt.y <= 40 / this.zoom) {
+          const hitCol = this.columns.find((c) => pt.x >= c.x1 && pt.x <= c.x2);
+          if (hitCol) {
+            this.callbacks.onSelectColumn(hitCol.index);
+          }
+        } else {
+          // Double-tap to zoom in / reset
+          const now = Date.now();
+          const tapDist = Math.hypot(
+            t.clientX - this.lastTapPos.x,
+            t.clientY - this.lastTapPos.y
+          );
+          if (now - this.lastTapTime < 300 && tapDist < 36) {
+            if (this.zoom > 1.25) this.fitToView();
+            else this.zoomBy(1.75, { x: t.clientX, y: t.clientY });
+            this.lastTapTime = 0;
+          } else {
+            this.lastTapTime = now;
+            this.lastTapPos = { x: t.clientX, y: t.clientY };
+          }
+        }
+      }
+
       if (this.dragging && this.dragStartImg && this.dragCurrImg && this.origImg) {
         this.dragging = false;
         const x1 = Math.max(0, Math.min(this.dragStartImg.x, this.dragCurrImg.x));
         const y1 = Math.max(0, Math.min(this.dragStartImg.y, this.dragCurrImg.y));
-        const x2 = Math.min(this.origImg.naturalWidth, Math.max(this.dragStartImg.x, this.dragCurrImg.x));
-        const y2 = Math.min(this.origImg.naturalHeight, Math.max(this.dragStartImg.y, this.dragCurrImg.y));
+        const x2 = Math.min(
+          this.origImg.naturalWidth,
+          Math.max(this.dragStartImg.x, this.dragCurrImg.x)
+        );
+        const y2 = Math.min(
+          this.origImg.naturalHeight,
+          Math.max(this.dragStartImg.y, this.dragCurrImg.y)
+        );
         this.dragStartImg = null;
         this.dragCurrImg = null;
         this.draw();
@@ -381,9 +537,9 @@ export class ImageCanvasController {
     ctx.translate(this.panX, this.panY);
     ctx.scale(this.zoom, this.zoom);
 
-    // Subtle canvas shadow around table image
-    ctx.shadowColor = "rgba(0,0,0,0.35)";
-    ctx.shadowBlur = 18 / this.zoom;
+    // Subtle elevation around table image
+    ctx.shadowColor = "rgba(0,0,0,0.32)";
+    ctx.shadowBlur = 22 / this.zoom;
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, iw, ih);
     ctx.shadowColor = "transparent";
@@ -400,12 +556,36 @@ export class ImageCanvasController {
       ctx.drawImage(this.editedImg, 0, 0);
       ctx.restore();
 
-      // Divider line
+      // Divider line + draggable circular handle
       ctx.strokeStyle = "#14b8a6";
       ctx.lineWidth = 2.5 / this.zoom;
       ctx.beginPath();
       ctx.moveTo(splitX, 0);
       ctx.lineTo(splitX, ih);
+      ctx.stroke();
+
+      const handleR = 16 / this.zoom;
+      const handleY = ih / 2;
+      ctx.fillStyle = "#0f172a";
+      ctx.strokeStyle = "#14b8a6";
+      ctx.lineWidth = 2.5 / this.zoom;
+      ctx.beginPath();
+      ctx.arc(splitX, handleY, handleR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Left / right arrows inside handle
+      const arrowOff = 5 / this.zoom;
+      const arrowSize = 4 / this.zoom;
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.8 / this.zoom;
+      ctx.beginPath();
+      ctx.moveTo(splitX - arrowOff + arrowSize * 0.5, handleY - arrowSize);
+      ctx.lineTo(splitX - arrowOff - arrowSize * 0.6, handleY);
+      ctx.lineTo(splitX - arrowOff + arrowSize * 0.5, handleY + arrowSize);
+      ctx.moveTo(splitX + arrowOff - arrowSize * 0.5, handleY - arrowSize);
+      ctx.lineTo(splitX + arrowOff + arrowSize * 0.6, handleY);
+      ctx.lineTo(splitX + arrowOff - arrowSize * 0.5, handleY + arrowSize);
       ctx.stroke();
     } else if (this.editedImg && !this.showOverlays) {
       ctx.drawImage(this.editedImg, 0, 0);
@@ -434,13 +614,13 @@ export class ImageCanvasController {
         const bh = item.bbox.y2 - item.bbox.y1;
 
         let stroke = "#10b981";
-        let fill = "rgba(16, 185, 129, 0.12)";
+        let fill = "rgba(16, 185, 129, 0.11)";
         if (!item.active) {
           stroke = "#64748b";
           fill = "rgba(100, 116, 139, 0.14)";
         } else if (item.manual_override !== null) {
           stroke = "#f59e0b";
-          fill = "rgba(245, 158, 11, 0.15)";
+          fill = "rgba(245, 158, 11, 0.14)";
         }
         if (isSel) {
           stroke = "#38bdf8";

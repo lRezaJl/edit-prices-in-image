@@ -114,7 +114,9 @@ class MainActivity : TauriActivity() {
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
         ViewCompat.setOnApplyWindowInsetsListener(webView) { view, windowInsets ->
-            val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+            )
             view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
             windowInsets
         }
