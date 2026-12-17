@@ -1,0 +1,15 @@
+[package]
+name = "price-core"
+version.workspace = true
+edition.workspace = true
+description = "Cross-platform Rust core engine for table OCR analysis, Persian/English price calculation, image rendering, and Excel/text export."
+
+[dependencies]
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+rust_xlsxwriter = "0.106"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

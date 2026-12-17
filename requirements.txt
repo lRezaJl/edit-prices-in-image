@@ -1,5 +1,0 @@
-pillow 
-tkinterdnd2 
-reportlab
-pytesseract 
-numpy
