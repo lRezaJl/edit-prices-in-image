@@ -94,6 +94,7 @@ htmlcov/
 .coverage
 .coverage.*
 docs/_build/
+.agents/*
 
 # ========================================
 # AI Agent Skills
